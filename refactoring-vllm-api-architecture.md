@@ -211,16 +211,18 @@ converted into a class-based service using `fastapi-cbx`.
 (Note: imports assume vLLM repository context)
 
 ```python
+
 import asyncio
 import json
 import ssl
 from argparse import Namespace
 from collections.abc import AsyncGenerator
 from typing import Any
-from fastapi import FastAPI, Request, APIRouter
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+
 from cbx import cbr
-from vllm.engine import llm_engine
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.async_llm_engine import AsyncLLMEngine
@@ -237,21 +239,12 @@ from vllm.version import __version__ as VLLM_VERSION
 
 @cbr(router=APIRouter())
 class API:
+    logger = init_logger("vllm.entrypoints.api_server")
 
-    logger = init_logger("vllm.entrypoints.api")
-
-    def __init__(
-        self,
-        args: Namespace,
-        llm_engine: AsyncLLMEngine | None = None
-    ):
-        self.engine_args = AsyncEngineArgs.from_cli_args(args)
-        if llm_engine:
-            self.engine = llm_engine
-        else:
-            self.engine = AsyncLLMEngine.from_engine_args(
-                self.engine_args, usage_context=UsageContext.API_SERVER
-            )
+    def __init__(self, llm_engine: AsyncLLMEngine):
+        # Initialize API-specific parameters here instead of passing them around.
+        # Reuse shared resources supplied by the caller without recreating them.
+        self.engine = llm_engine
 
     @cbr.get("/health")
     @staticmethod
@@ -266,7 +259,7 @@ class API:
         # Since SamplingParams is created fresh per request, safe to skip clone
         sampling_params = SamplingParams(**request_dict, skip_clone=True)
         request_id = random_uuid()
-        results_generator = await self.engine.generate(prompt, sampling_params, request_id)
+        results_generator = self.engine.generate(prompt, sampling_params, request_id)
 
         # Streaming case
         async def stream_results() -> AsyncGenerator[bytes, None]:
@@ -274,8 +267,7 @@ class API:
                 prompt = request_output.prompt
                 assert prompt is not None
                 text_outputs = [
-                    prompt + output.text
-                    for output in request_output.outputs
+                    prompt + output.text for output in request_output.outputs
                 ]
                 ret = {"text": text_outputs}
                 yield (json.dumps(ret) + "\n").encode("utf-8")
@@ -294,8 +286,7 @@ class API:
         assert final_output is not None
         prompt = final_output.prompt
         assert prompt is not None
-        text_outputs = [
-            prompt + output.text for output in final_output.outputs]
+        text_outputs = [prompt + output.text for output in final_output.outputs]
         ret = {"text": text_outputs}
         return JSONResponse(ret)
 
@@ -309,49 +300,58 @@ class API:
         - other fields: the sampling parameters (See `SamplingParams` for details).
         """
         request_dict = await request.json()
-        return await self._generate(request_dict, raw_request=request)
+        return await self._generate(request_dict=request_dict, raw_request=request)
 
 
 class Server:
 
     logger = init_logger("vllm.entrypoints.server")
 
-    @staticmethod
-    def create_app(
-        args: Namespace,
-        llm_engine: AsyncLLMEngine | None = None
-    ) -> FastAPI:
-        app = FastAPI(root_path=args.root_path)
-        API(args, llm_engine)
+    def __init__(self, args: Namespace) -> None:
+        # Initialize only parameters required by every execution path.
+        # Set others to None and bind them later when needed.
+        self.args = args
+        self.engine_args = AsyncEngineArgs.from_cli_args(args)
+        self.engine_client: AsyncLLMEngine | None = None
+
+    def create_app(self, llm_engine: AsyncLLMEngine) -> FastAPI:
+        self.engine_client = llm_engine
+        app = FastAPI(root_path=self.args.root_path)
+        API(llm_engine)
         app.include_router(API.router)
         return app
 
-    @classmethod
-    async def run(
-        cls,
-        args: Namespace,
+    async def run_server(
+        self,
         llm_engine: AsyncLLMEngine | None = None,
-        **uvicorn_kwargs: Any
-    ):
-        cls.logger.info("vLLM API server version %s", VLLM_VERSION)
-        cls.logger.info("args: %s", args)
+        **uvicorn_kwargs: Any,
+    ) -> None:
+        self.logger.info("vLLM API server version %s", VLLM_VERSION)
+        self.logger.info("args: %s", self.args)
 
         set_ulimit()
 
-        app = cls.create_app(args, llm_engine)
+        engine_client = llm_engine  # Prepare shared resources here, then pass to APIs.
+        if engine_client is None:
+            engine_client = AsyncLLMEngine.from_engine_args(
+                self.engine_args, usage_context=UsageContext.API_SERVER
+            )
+
+        app = self.create_app(engine_client)
 
         shutdown_task = await serve_http(
             app,
             sock=None,
-            enable_ssl_refresh=args.enable_ssl_refresh,
-            host=args.host,
-            port=args.port,
-            log_level=args.log_level,
+            enable_ssl_refresh=self.args.enable_ssl_refresh,
+            engine_client=self.engine_client,
+            host=self.args.host,
+            port=self.args.port,
+            log_level=self.args.log_level,
             timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
-            ssl_keyfile=args.ssl_keyfile,
-            ssl_certfile=args.ssl_certfile,
-            ssl_ca_certs=args.ssl_ca_certs,
-            ssl_cert_reqs=args.ssl_cert_reqs,
+            ssl_keyfile=self.args.ssl_keyfile,
+            ssl_certfile=self.args.ssl_certfile,
+            ssl_ca_certs=self.args.ssl_ca_certs,
+            ssl_cert_reqs=self.args.ssl_cert_reqs,
             **uvicorn_kwargs,
         )
 
@@ -388,6 +388,7 @@ if __name__ == "__main__":
     parser.add_argument("--log-level", type=str, default="debug")
     parser = AsyncEngineArgs.add_cli_args(parser)
     args = parser.parse_args()
-    asyncio.run(Server.run(args))
+    server = Server(args)
+    asyncio.run(server.run_server())
 
 ```
